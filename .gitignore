@@ -1,0 +1,15 @@
+# Runtime state (written to ~/.hermes/cache/openrouter-router/ by default)
+cache.json
+state.json
+*.tmp
+
+# Python
+__pycache__
+*.py[cod]
+.venv/
+venv/
+
+# Local backups and editor noise
+*.bak
+*.bak-*
+.DS_Store
