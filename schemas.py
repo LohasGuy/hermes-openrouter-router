@@ -5,6 +5,8 @@ COMPARE = {
     "description": (
         "Compare all OpenRouter providers for a given model. Returns price per 1M tokens, "
         "uptime, p50 latency and p50 throughput, ranked by stability > price > speed. "
+        "Eligible providers need status 0, 30-minute uptime >= 99%, tool support, and a "
+        "known p50 latency of at most 3000 ms (unknown latency stays eligible). "
         "Use when the user asks which OpenRouter provider is cheapest/fastest/most stable "
         "for a model."
     ),

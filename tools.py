@@ -42,6 +42,10 @@ _LOCK = threading.RLock()
 
 # eligibility thresholds
 _MIN_UPTIME = 99.0
+# A provider slower than this (p50 latency, when known) is not eligible: a 7 s
+# first token is worse than paying a little more. Unknown latency stays eligible
+# (missing data is not evidence of slowness) and ranks last on the speed key.
+_MAX_LATENCY_MS = 3000.0
 _REQUIRED_PARAM = "tools"
 
 
@@ -246,6 +250,8 @@ def compare(model: str, refresh: bool = False) -> dict:
             reasons.append(f"status={row['status']}")
         if eff_uptime is not None and eff_uptime < _MIN_UPTIME:
             reasons.append(f"uptime={eff_uptime:.2f}%")
+        if lat is not None and lat > _MAX_LATENCY_MS:
+            reasons.append(f"latency={round(lat)}ms")
         if not row["supports_tools"]:
             reasons.append("no tools")
         if not slug:

@@ -61,8 +61,10 @@ turn without a restart or a new chat.
 
 ## Ranking
 
-1. Eligible = provider `status == 0`, 30-minute uptime ≥ 99% (falls back to 1-day uptime), and the
-   endpoint supports `tools`.
+1. Eligible = provider `status == 0`, 30-minute uptime ≥ 99% (falls back to 1-day uptime),
+   the endpoint supports `tools`, and its known p50 latency is ≤ 3000 ms. A provider with
+   unknown latency stays eligible (missing data is not proof of slowness) and ranks last on
+   the speed key.
 2. Sort by uptime descending, then blended cost ascending (input : output : cache = 1 : 1 : 1),
    then p50 latency ascending, then throughput descending.
 3. No eligible provider → the model's pin is removed and the UI warns, so an upstream outage cannot
@@ -87,7 +89,8 @@ throughput. Responses are cached for 10 minutes per model.
 ## 中文说明
 
 给 Hermes 用的 OpenRouter 提供商对比与硬锁插件。按稳定性 > 价格 > 速度给每个模型的全部上游
-提供商排名，切到 OpenRouter 模型时自动锁第一名；面板里可以手动改锁，并显示账户余额。
+提供商排名（p50 延迟超过 3000ms 的直接不合格；延迟未知的仍算合格，只是排在后面），切到
+OpenRouter 模型时自动锁第一名；面板里可以手动改锁，并显示账户余额（人民币，固定 1 USD = ¥6.8）。
 
 和已有的 `openrouter-provider-picker` 的区别：那个是手动勾选，这个是自动排名加锁。两者写同一
 个配置键，装一个就行。
