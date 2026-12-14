@@ -5,7 +5,7 @@
 // app's display.language (en / zh), falling back to en then the raw key.
 import { host, useValue, usePluginI18n, Button, Badge, COMPOSER_AREAS } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 const ID = 'openrouter-router'
 const MODEL_MENU_ROW_AREA = 'model_menu_row'
@@ -126,6 +126,44 @@ const listeners = new Set()
 const notify = () => listeners.forEach(fn => fn())
 const setInfo = (model, value) => { info[model] = value; notify() }
 
+// host.state.model is the composer's global draft atom, which can diverge from a
+// stored chat's own model (e.g. after a resume/restart). session.info carries the
+// live session model, so remember it per stored session and resolve from there.
+const sessionModels = new Map()
+const modelWatchers = new Set()
+const pendingModelLookups = new Set()
+function rememberSessionModel(session, model) {
+  if (!session || !model || sessionModels.get(session) === model) return
+  sessionModels.set(session, model)
+  modelWatchers.forEach(fn => fn())
+}
+// After a plugin reload the live session's earlier session.info is gone; ask the
+// gateway for the live session list once to recover the focused session's model.
+function resolveSessionModel(sessionId) {
+  if (!sessionId || sessionModels.has(sessionId) || pendingModelLookups.has(sessionId)) return
+  if (typeof host.request !== 'function') return
+  pendingModelLookups.add(sessionId)
+  host.request('session.active_list', { current_session_id: sessionId })
+    .then(res => {
+      const row = ((res && res.sessions) || []).find(s => s.id === sessionId || s.session_key === sessionId)
+      if (row && row.model) rememberSessionModel(sessionId, row.model)
+    })
+    .catch(() => {})
+    .finally(() => pendingModelLookups.delete(sessionId))
+}
+function useSessionModel() {
+  const fallback = useValue(host.state.model)
+  const focused = useValue(host.state.focusedStoredSessionId || host.state.activeSessionId || host.state.model)
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    const fn = () => setTick(t => t + 1)
+    modelWatchers.add(fn)
+    resolveSessionModel(focused)
+    return () => modelWatchers.delete(fn)
+  }, [focused])
+  return (focused && sessionModels.get(focused)) || fallback
+}
+
 const isOpenRouter = (model, provider) =>
   provider === 'openrouter' || (!provider && typeof model === 'string' && model.includes('/'))
 
@@ -218,7 +256,7 @@ function openProviderPane(ctx, model) {
 }
 
 function ComposerOpenButton({ ctx }) {
-  const model = useValue(host.state.model)
+  const model = useSessionModel()
   const t = usePluginI18n(ID)
   return jsx(Button, {
     type: 'button',
@@ -236,18 +274,26 @@ function ComposerOpenButton({ ctx }) {
 }
 
 function ProviderPane({ ctx, onHide }) {
-  const model = useValue(host.state.model)
+  const model = useSessionModel()
   const t = usePluginI18n(ID)
   const [state, setState] = useState({ loading: false, error: '', data: null })
   const [bal, setBal] = useState({ loading: true, error: '', data: null })
+  // A slower compare() for the previous model must not overwrite the current one.
+  const modelRef = useRef(model)
+  modelRef.current = model
+  const reqSeq = useRef(0)
 
   const refresh = async (force = false) => {
     if (!model) return
+    const reqModel = model
+    const seq = ++reqSeq.current
     setState(s => ({ ...s, loading: true, error: '' }))
     try {
-      const data = await loadCompare(ctx, model, force)
+      const data = await loadCompare(ctx, reqModel, force)
+      if (modelRef.current !== reqModel || seq !== reqSeq.current) return
       setState({ loading: false, error: '', data })
     } catch (err) {
+      if (modelRef.current !== reqModel || seq !== reqSeq.current) return
       setState({ loading: false, error: String(err && err.message ? err.message : err), data: null })
     }
   }
@@ -274,6 +320,7 @@ function ProviderPane({ ctx, onHide }) {
       setState(s => ({
         ...s,
         data: {
+          model,
           count: st.count,
           locked: st.locked,
           recommended_provider: st.provider,
@@ -303,7 +350,7 @@ function ProviderPane({ ctx, onHide }) {
     }
   }
 
-  const data = state.data
+  const data = state.data && state.data.model === model ? state.data : null
   const rows = data && data.eligible ? data.eligible : []
   const locked = data ? data.locked : null
 
@@ -488,7 +535,8 @@ export default {
       const payload = (evt && evt.payload) || evt || {}
       const model = payload.model || ''
       const provider = payload.provider || ''
-      const session = payload.stored_session_id || payload.session_id || ''
+      const session = payload.stored_session_id || payload.session_id || (evt && evt.session_id) || ''
+      rememberSessionModel(session, model)
       const sessionChanged = session !== lastSession
       const changed = model !== lastModel || sessionChanged
       if (sessionChanged) {
