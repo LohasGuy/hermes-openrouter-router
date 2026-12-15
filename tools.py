@@ -18,6 +18,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -25,15 +26,22 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 PLUGIN_DIR = Path(__file__).resolve().parent
+
+
 # 运行时状态出同步目录：源码在 OneDrive 项目目录（多端同步），cache/state 若写在此处
-# 会因多端并发写产生 OneDrive conflict 副本。落点固定到本机 ~/.hermes/cache。
-# 覆盖用 OPENROUTER_ROUTER_STATE_DIR。
-STATE_DIR = Path(
-    os.environ.get("OPENROUTER_ROUTER_STATE_DIR")
-    or (Path.home() / ".hermes" / "cache" / "openrouter-router")
-).expanduser()
-CACHE_FILE = STATE_DIR / "cache.json"
-STATE_FILE = STATE_DIR / "state.json"
+# 会因多端并发写产生 OneDrive conflict 副本。落点跟当前 active profile 的 HERMES_HOME，
+# 每次调用现取（同一宿主进程可能托管多个 profile，不能在 import 时定死）。
+def _state_dir() -> Path:
+    from hermes_constants import get_hermes_home
+    return Path(get_hermes_home()) / "cache" / "openrouter-router"
+
+
+def _cache_file() -> Path:
+    return _state_dir() / "cache.json"
+
+
+def _state_file() -> Path:
+    return _state_dir() / "state.json"
 
 _UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 _PROVIDERS_TTL = 3600
@@ -65,15 +73,15 @@ def _write_json(path: Path, payload: dict) -> None:
 
 
 def _cache() -> dict:
-    return _read_json(CACHE_FILE)
+    return _read_json(_cache_file())
 
 
 def _state() -> dict:
-    return _read_json(STATE_FILE)
+    return _read_json(_state_file())
 
 
 def _save_state(state: dict) -> None:
-    _write_json(STATE_FILE, state)
+    _write_json(_state_file(), state)
 
 
 def _http_get(url: str, timeout: int = 25) -> str:
@@ -105,7 +113,7 @@ def providers_map(refresh: bool = False) -> dict[str, str]:
                 if key:
                     mapping[key] = slug
         cache["providers"] = {"ts": time.time(), "map": mapping}
-        _write_json(CACHE_FILE, cache)
+        _write_json(_cache_file(), cache)
         return mapping
     except Exception as exc:
         logger.warning("openrouter providers fetch failed: %s", exc)
@@ -156,7 +164,7 @@ def page_stats(model: str, refresh: bool = False) -> dict[str, dict]:
             }
         cache = _cache()
         cache.setdefault("pages", {})[model] = {"ts": time.time(), "stats": stats}
-        _write_json(CACHE_FILE, cache)
+        _write_json(_cache_file(), cache)
     except Exception as exc:
         logger.warning("openrouter page stats fetch failed for %s: %s", model, exc)
     return stats
@@ -345,7 +353,7 @@ def _record_state(model: str, slug: str | None, manual: bool, action: str) -> No
         models[model] = {"slug": slug, "manual": manual, "ts": time.time(), "action": action}
     else:
         models.pop(model, None)
-    _write_json(STATE_FILE, state)
+    _write_json(_state_file(), state)
 
 
 def _state_entry(model: str) -> dict:
@@ -437,39 +445,42 @@ def _broadcast(kind: str, payload: dict) -> None:
 # 单位 USD；面板统一按 CNY_PER_USD 折人民币（与 hermes-ops-hud 同一口径）。
 CNY_PER_USD = 6.8
 _BALANCE_TTL = 60.0
-_balance_cache: dict[str, Any] = {"ts": 0.0, "payload": None}
+# Keyed by (active profile home, key) so a multiplexed host never serves one
+# profile's balance from another profile's cache entry.
+_balance_cache: dict[str, dict[str, Any]] = {}
 
 
 def _openrouter_key() -> str:
-    """OPENROUTER_API_KEY via Hermes' secret scope, then the process env, then .env.
+    """OPENROUTER_API_KEY via Hermes' profile-aware secret scope only.
 
-    Hermes hands plugins secrets through ``agent.secret_scope`` (profile-aware,
-    safe under multiplexing). The env and ``.env`` fallbacks keep standalone
-    use working outside a Hermes host.
+    No process-env / ``.env`` fallback: Hermes hands plugins secrets through
+    ``agent.secret_scope`` so multiplexed profiles cannot read each other's keys.
     """
-    try:
-        from agent.secret_scope import get_secret
+    from agent.secret_scope import get_secret
 
-        key = (get_secret("OPENROUTER_API_KEY", "") or "").strip()
-        if key:
-            return key
-    except Exception as exc:
-        logger.debug("secret scope lookup unavailable: %s", exc)
+    return (get_secret("OPENROUTER_API_KEY", "") or "").strip()
 
-    key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
-    if key:
-        return key
-    home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
-    try:
-        for line in (home / ".env").read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if line.startswith("OPENROUTER_API_KEY="):
-                value = line.split("=", 1)[1].strip().strip('"').strip("'")
-                if value:
-                    return value
-    except Exception as exc:
-        logger.info("openrouter key lookup failed: %s", exc)
-    return ""
+
+def _origin(url: str) -> tuple[str, str, int]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    return scheme, (parts.hostname or "").lower(), port
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects that change scheme, host or port (Authorization stays put)."""
+
+    def __init__(self, origin: tuple[str, str, int]) -> None:
+        self._origin = origin
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _origin(newurl) != self._origin:
+            raise urllib.error.HTTPError(
+                req.full_url, code,
+                f"refusing cross-origin redirect to {newurl}", headers, fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _http_get_json(url: str, *, key: str = "", timeout: int = 20) -> dict:
@@ -477,23 +488,21 @@ def _http_get_json(url: str, *, key: str = "", timeout: int = 20) -> dict:
     if key:
         headers["Authorization"] = "Bearer " + key
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    opener = urllib.request.build_opener(_SameOriginRedirectHandler(_origin(url)))
+    with opener.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
 def balance(refresh: bool = False) -> dict:
     """账户余额：``/api/v1/credits``（累计额度 - 累计用量）+ ``/api/v1/key``（日/周/月用量）。"""
     now = time.time()
-    cached = _balance_cache.get("payload")
-    if not refresh and cached and now - float(_balance_cache.get("ts") or 0) < _BALANCE_TTL:
-        return cached
-
     key = _openrouter_key()
     if not key:
-        raise RuntimeError(
-            "missing_api_key: set OPENROUTER_API_KEY for Hermes "
-            "(secret scope, environment, or ~/.hermes/.env)"
-        )
+        raise RuntimeError("missing_api_key: set OPENROUTER_API_KEY in Hermes' secret scope")
+    cache_key = str(_state_dir()) + "\n" + key
+    cached = _balance_cache.get(cache_key) or {}
+    if not refresh and cached.get("payload") and now - float(cached.get("ts") or 0) < _BALANCE_TTL:
+        return cached["payload"]
     credits = _http_get_json("https://openrouter.ai/api/v1/credits", key=key).get("data") or {}
     total = _num(credits.get("total_credits"), 0.0)
     usage = _num(credits.get("total_usage"), 0.0)
@@ -522,7 +531,7 @@ def balance(refresh: bool = False) -> dict:
         "fetched_at": now,
         "fetched_at_cst": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
     }
-    _balance_cache.update(ts=now, payload=payload)
+    _balance_cache[cache_key] = {"ts": now, "payload": payload}
     return payload
 
 

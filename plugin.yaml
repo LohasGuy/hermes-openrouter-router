@@ -1,5 +1,5 @@
 name: openrouter-router
-version: "0.2.2"
+version: "0.2.3"
 description: "Compare every OpenRouter provider for a model and hard-lock the best one (stability > price > speed), with auto-lock on model switch and an account-balance bar. Desktop pane + two agent tools."
 author: LohasGuy
 requires_hermes: ">=1.0.0"

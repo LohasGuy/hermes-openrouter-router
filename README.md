@@ -41,8 +41,9 @@ not appear.
 ## Requirements
 
 - Hermes Agent with the desktop plugin SDK (`usePluginI18n`, `host.openWorkspace`).
-- `OPENROUTER_API_KEY` in the Hermes secret scope, the process environment, or `~/.hermes/.env`.
-  The key is only sent to `openrouter.ai`.
+- `OPENROUTER_API_KEY` in the active profile's Hermes secret scope, read through
+  `agent.secret_scope.get_secret("OPENROUTER_API_KEY")` (no process-env or `.env` fallback).
+  The key is only sent to `openrouter.ai`; cross-origin redirects are refused.
 
 ## What it writes
 
@@ -73,7 +74,8 @@ turn without a restart or a new chat.
 
 Data comes from OpenRouter's public endpoints (`/api/v1/providers`,
 `/api/v1/models/<id>/endpoints`) plus the server-rendered model page for p50 latency and
-throughput. Responses are cached for 10 minutes per model.
+throughput. Responses are cached for 10 minutes per model. Cache and state files live under the
+active profile's `<HERMES_HOME>/cache/openrouter-router/`, resolved per call.
 
 ## Limitations
 
